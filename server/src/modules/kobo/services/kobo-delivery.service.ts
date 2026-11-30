@@ -249,6 +249,9 @@ export class KoboDeliveryService {
           const hash = createHash('sha256');
           for await (const chunk of handle.createReadStream({ start: 0, autoClose: false })) hash.update(chunk);
           artifact.sha256 = hash.digest('hex');
+          artifact.sizeBytes = (await handle.stat()).size;
+          artifact.fileHash = await computeFileHashFromHandle(handle);
+          artifact.artifactId = artifact.sha256;
         } finally {
           await handle.close();
         }
@@ -261,6 +264,11 @@ export class KoboDeliveryService {
       return {
         ...artifact,
         ...record.metadata,
+        // Equivalent KEPUBs can have different ZIP bytes after a rebuild.
+        sha256: artifact.sha256,
+        sizeBytes: artifact.sizeBytes,
+        fileHash: artifact.fileHash,
+        artifactId: artifact.artifactId,
         release: async () => {
           await conversionRelease?.();
           await artifact.release();
