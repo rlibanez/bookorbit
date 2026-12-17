@@ -1,6 +1,8 @@
-import { randomUUID } from 'crypto';
-import { readFile, readdir } from 'fs/promises';
+import { createHash, randomUUID } from 'crypto';
+import { readFile, readdir, rm, writeFile } from 'fs/promises';
 import { join } from 'path';
+import { ZipArchive } from 'archiver';
+import * as unzipper from 'unzipper';
 import { and, eq, sql } from 'drizzle-orm';
 import { Permission } from '@bookorbit/types';
 
@@ -538,6 +540,57 @@ describe('Kobo download identity in KOReader (e2e)', { timeout: 180_000 }, () =>
     const after = await match(hash);
     expect(after.libraryVersion).not.toBe(before);
     expect(after.matches).toEqual([]);
+  });
+
+  it('downloads and resumes an equivalent KEPUB rebuilt after eviction without rewriting its delivery identity', async () => {
+    const created = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/kobo/devices',
+      headers: authHeader(user.accessToken),
+      payload: { name: 'Rebuilt KEPUB device' },
+    });
+    expect(created.statusCode).toBe(201);
+    const device = created.json() as { id: number; token: string };
+    const deliveries = ctx.app.get(KoboDeliveryService);
+    const stored = await deliveries.offer(user.userId, device.id, source.bookId);
+    const originalMetadata = { ...stored.metadata };
+    const entries = await unzipper.Open.file(downloadPath);
+    const archive = new ZipArchive({ store: true });
+    const chunks: Buffer[] = [];
+    archive.on('data', (chunk: Buffer) => chunks.push(chunk));
+    const complete = new Promise<void>((resolve, reject) => {
+      archive.on('end', resolve);
+      archive.on('error', reject);
+    });
+    for (const entry of [...entries.files].reverse()) archive.append(await entry.buffer(), { name: entry.path });
+    await archive.finalize();
+    await complete;
+    const bytes = Buffer.concat(chunks);
+    const rebuilt = join(ctx.fixture.rootPath, 'equivalent-rebuild.kepub.epub');
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    expect(sha256).not.toBe(stored.metadata.sha256);
+    await writeFile(rebuilt, bytes);
+    const conversion = vi.spyOn(ctx.app.get(KepubConversionService), 'getKepubPath').mockResolvedValue(rebuilt);
+    try {
+      const url = `/api/v1/kobo/${device.token}/v1/books/${source.bookId}/download?delivery=${stored.id}`;
+      const response = await ctx.app.inject({ method: 'GET', url });
+      expect(response.statusCode).toBe(200);
+      expect(response.rawPayload).toEqual(bytes);
+      expect(response.headers['content-length']).toBe(String(bytes.length));
+      expect(response.headers.etag).toBe(`"${sha256}"`);
+      const hash = await computeFileHash(rebuilt);
+      expect(response.headers['x-bookorbit-file-hash']).toBe(hash);
+      const partial = await ctx.app.inject({ method: 'GET', url, headers: { range: 'bytes=10-99', 'if-range': `"${sha256}"` } });
+      expect(partial.statusCode).toBe(206);
+      expect(partial.rawPayload).toEqual(bytes.subarray(10, 100));
+      const current = await deliveries.current(user.userId, device.id, source.bookId);
+      expect(current!.id).toBe(stored.id);
+      expect(current!.metadata).toEqual(originalMetadata);
+      expect((await match(hash)).matches).toEqual([{ hash, bookId: source.bookId, bookFileId: source.bookFileId }]);
+    } finally {
+      conversion.mockResolvedValue(downloadPath);
+      await rm(rebuilt, { force: true });
+    }
   });
 
   it('replaces an offer its source can no longer rebuild instead of failing every download of the book', async () => {

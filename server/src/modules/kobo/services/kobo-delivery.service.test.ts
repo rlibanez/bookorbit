@@ -7,6 +7,8 @@ import { ZipArchive } from 'archiver';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { kepubContentDigest } from './kepub-content-digest';
+import { openDeliveryStream } from '../../book/delivery-stream';
+import { computeFileHash } from '../../../common/utils/file-hash.utils';
 
 import {
   KoboDeliveryService,
@@ -324,7 +326,7 @@ describe('KoboDeliveryService.resolve with a rebuilt KEPUB', () => {
     ['OEBPS/content.opf', '<package/>'],
   ];
 
-  async function writeKepub(name: string, entries: [string, string][]): Promise<string> {
+  async function writeKepub(name: string, entries: [string, string][], store = false): Promise<string> {
     const archive = new ZipArchive({ zlib: { level: 6 } });
     const chunks: Buffer[] = [];
     archive.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -332,7 +334,7 @@ describe('KoboDeliveryService.resolve with a rebuilt KEPUB', () => {
       archive.on('end', resolve);
       archive.on('error', reject);
     });
-    for (const [entry, body] of entries) archive.append(body, { name: entry, store: entry === 'mimetype' });
+    for (const [entry, body] of entries) archive.append(body, { name: entry, store: store || entry === 'mimetype' });
     await archive.finalize();
     await complete;
     const path = join(root, name);
@@ -379,17 +381,28 @@ describe('KoboDeliveryService.resolve with a rebuilt KEPUB', () => {
     });
   }
 
-  it('accepts a rebuild that holds the delivered conversion in another entry order, under the delivered sha', async () => {
+  it.each([false, true])('streams equivalent rebuilt ZIP bytes (uncompressed=%s) without changing the stored delivery', async (store) => {
     const delivered = await writeKepub('delivered.kepub.epub', [...BASE, chapter('One.')]);
-    const rebuilt = await writeKepub('rebuilt.kepub.epub', [BASE[0], chapter('One.'), BASE[2], BASE[1]]);
+    const rebuilt = await writeKepub('rebuilt.kepub.epub', [BASE[0], chapter('One.'), BASE[2], BASE[1]], store);
     const deliveredSha = await sha256Of(delivered);
     expect(await sha256Of(rebuilt)).not.toBe(deliveredSha);
     const { service } = makeResolver(rebuilt);
 
-    const artifact = await service.resolve(1, 2, kepubRecord(deliveredSha, { kepubContentDigest: await kepubContentDigest(delivered) }));
+    const stored = kepubRecord(deliveredSha, { kepubContentDigest: await kepubContentDigest(delivered) });
+    const originalMetadata = { ...stored.metadata };
+    const artifact = await service.resolve(1, 2, stored);
 
     expect(artifact.path).toBe(rebuilt);
-    expect(artifact.sha256).toBe(deliveredSha);
+    expect(artifact.sha256).toBe(await sha256Of(rebuilt));
+    expect(artifact.artifactId).toBe(artifact.sha256);
+    expect(artifact.fileHash).toBe(await computeFileHash(rebuilt));
+    const expected = await readFile(rebuilt);
+    expect(artifact.sizeBytes).toBe(expected.length);
+    expect(stored.metadata).toEqual(originalMetadata);
+    const stream = await openDeliveryStream(artifact);
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) chunks.push(chunk as Buffer);
+    expect(Buffer.concat(chunks)).toEqual(expected);
   });
 
   it('refuses a rebuild whose text differs from the delivered conversion', async () => {
